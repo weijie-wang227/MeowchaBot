@@ -4,13 +4,16 @@ from telegram.ext import (
     ConversationHandler, MessageHandler, filters, ContextTypes
 )
 from supabase import create_client
+import os
+from dotenv import load_dotenv
 
+load_dotenv()
 # --- Config ---
-TOKEN = "7136498348:AAHbYBFZnHvlqUrzDyOSYURTgwOoVYekOqM"
-SUPABASE_URL = "https://qhvzbeffnihlxnenoewj.supabase.co"
-SUPABASE_KEY = "sb_publishable_XY3iIH4RaQyM7SZfJqELFA_uruy8KUo"
-STAFF_CHAT_ID = -1002957546078
-
+TOKEN = os.getenv("BOT_TOKEN")
+SUPABASE_URL = os.getenv("SUPABASE_URL")
+SUPABASE_KEY = os.getenv("SUPABASE_KEY")
+STAFF_CHAT_ID = int(os.getenv("STAFF_CHAT_ID"))
+print(STAFF_CHAT_ID)
 supabase = create_client(SUPABASE_URL, SUPABASE_KEY)
 bot = Bot(token=TOKEN)
 
@@ -21,6 +24,7 @@ VIEW_ORDERS, VIEW_ORDER_DETAIL = range(2)
 # ----------------- USER MODE ----------------- #
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     chat_id = update.effective_chat.id
+    context.user_data["free"] = False
 
     if chat_id == STAFF_CHAT_ID:
         await update.message.reply_text("👋 Welcome staff!\nUse /open_shop to allow ordering")
@@ -30,17 +34,27 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     shop_status = response.data[0]["is_open"]
 
     if not shop_status:
-        await update.message.reply_text("❌ Sorry, the shop is currently closed. Come back later!")
+        await update.message.reply_text(f"Chat ID: {chat_id}")
         return ConversationHandler.END
     # User mode ordering flow
     keyboard = [
         [InlineKeyboardButton("No bullshit (Classic Matcha Latte) $4.50", callback_data="No Bullshit")],
         [InlineKeyboardButton("La Passione (Matcha Latte with Yuzu) $5.00", callback_data="La Passione")],
         [InlineKeyboardButton("Blue Waffle (Matcha Latte with Blueberry) $5.00", callback_data="Blue Waffle")],
+        [InlineKeyboardButton(" $5.00", callback_data="")]
     ]
     user = update.effective_user
     context.user_data["user_handle"] = user.username or user.first_name
-    await update.message.reply_text("🍵 Meowcha Matcha is now open! What would you like to order?",
+    
+    query = supabase.table("orders").select("*", count="exact").eq("status", "pending").eq("user_chat_id", chat_id).execute()
+    count = query.count
+
+    if count % 4 == 3:
+        context.user_data["free"] = True
+        await update.message.reply_text("Enjoy your free drink! What would you like?", 
+                                        reply_markup=InlineKeyboardMarkup(keyboard))
+    else:
+        await update.message.reply_text("🍵 Meowcha Matcha is now open! What would you like to order?",
                                     reply_markup=InlineKeyboardMarkup(keyboard))
     return CHOOSE_ADDON
 
@@ -98,6 +112,8 @@ async def choose_timing(update: Update, context: ContextTypes.DEFAULT_TYPE):
 async def confirm(update: Update, context: ContextTypes.DEFAULT_TYPE):
     context.user_data["timing"] = update.message.text
     drink, addon, sugar = context.user_data["drink"], context.user_data["addon"], context.user_data["sugar"]
+    if context.user_data["free"]:
+        context.user_data["price"] = 0
     location, timing, price = (context.user_data["location"], context.user_data["timing"], context.user_data["price"])
 
     keyboard = [
@@ -143,7 +159,7 @@ async def done(update: Update, context: ContextTypes.DEFAULT_TYPE):
         }
         response = supabase.table("orders").insert(data).execute()
         order_id = response.data[0]["id"]
-
+        
         # Notify staff group
         text = (
             f"📢 New Order Alert!\n\n"
@@ -157,9 +173,19 @@ async def done(update: Update, context: ContextTypes.DEFAULT_TYPE):
             f"Price: ${price:.2f}"
         )
         await bot.send_message(chat_id=STAFF_CHAT_ID, text=text)
-
-        await query.message.reply_text(f"✅ Order received: {drink}. Your order ID is {order_id}\n"
-                                       f"Please paynow to 86716281\n\nUse /start to order again")
+        
+        db_query = supabase.table("orders").select("*", count="exact").eq("status", "pending").eq("user_chat_id", user_chat_id).execute()
+        count = db_query.count
+        if count % 4 == 3:
+            await query.message.reply_text(f"✅ Order received: {drink}. Your order ID is {order_id}\n"
+                                       f"Please paynow to 86716281\n\nUse /start to order your free drink!")
+        elif count % 4 == 0 and count > 0:
+            await query.message.reply_text(f"✅ Order received: {drink}. Your order ID is {order_id}\n"
+                                       f"Enjoy your free drink\n\nUse /start to order again")
+        else:
+            await query.message.reply_text(f"✅ Order received: {drink}. Your order ID is {order_id}\n"
+                                       f"Please paynow to 86716281\n\nUse /start to order again\n"
+                                       f"Order {3-count%4} more to get a free drink!")
     else:
         await query.message.reply_text("❌ Order cancelled.")
 
